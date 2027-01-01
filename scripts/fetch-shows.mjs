@@ -1,5 +1,7 @@
 // 每天自動抓「今天的表演時間」，輸出成 shows.json（給 Apps Script 讀）
 // 1) 先用真正的瀏覽器開 USJ 官網時刻表頁（JavaScript 會執行，所以讀得到內容）
+//    「時刻表」和「運行時間」是兩個分頁，第二個分頁沒點開時文字是隱藏的，所以直接讀網頁元素。
+//    兩個分頁都讀到，就是「今天園區的完整設施名單」，App 會照這份名單自動上架／下架設施。
 // 2) 官網讀不到或日期不是今天，改讀「ユニバリアル」每日更新頁
 // 都失敗就不動 shows.json（保留上一份）。
 // 只有「已經過了日本時間 10:00，而且今天一次都還沒抓成功」才算真的失敗（亮紅燈、寄信通知）；
@@ -50,10 +52,12 @@ const ymd = (m) => `${m[1]}-${String(m[2]).padStart(2, '0')}-${String(m[3]).padS
 const DATE_ONLY_RE = /^(\d{4})\s*年\s*(\d{1,2})\s*月\s*(\d{1,2})\s*日(?:\s*[（(][日月火水木金土][）)])?$/;
 
 // 官網（渲染後的文字）：日期標題 → 「時刻表」區段 → 「運行時間」區段
-export function parseOfficialText(text, today) {
+// dom：直接從網頁元素讀到的 { shows, operations }，有讀到就優先使用（不受電腦版／手機版版面影響）
+export function parseOfficialText(text, today, dom) {
   const lines = text.split('\n').map((s) => s.replace(/[\u00a0\u3000]/g, ' ').trim()).filter(Boolean);
   const dates = lines.map((l) => l.match(DATE_ONLY_RE)).filter(Boolean).map(ymd);
   if (!dates.includes(today)) return { error: `官網頁面的日期不是今天（找到：${dates.slice(0, 3).join(', ') || '沒有日期'}）` };
+  if (dom && dom.shows.length >= 5) return { shows: dom.shows, operations: dom.operations };
   const iShow = lines.findIndex((l) => /^時刻表$/.test(l));
   const iOp = lines.findIndex((l) => /^運行時間$/.test(l));
   if (iShow < 0) return { error: '官網頁面找不到「時刻表」區段' };
@@ -85,7 +89,7 @@ export function parseFallbackText(text, today) {
 }
 
 // ready(text) 回傳 true 才算內容載入完成；等不到也照樣把目前的文字交回去，讓後面判斷原因
-async function pageText(browser, url, ready) {
+async function pageText(browser, url, ready, extract) {
   const page = await browser.newPage();
   try {
     await page.setUserAgent('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36');
@@ -96,7 +100,8 @@ async function pageText(browser, url, ready) {
       // 官網的時刻表是頁面打開後才用 JavaScript 載入的：要等到真的出現時間，不能只看到「時刻表」標題就讀
       await page.waitForFunction(ready, { timeout: 40000, polling: 1000 }).catch(() => {});
     }
-    return await page.evaluate(() => document.body ? document.body.innerText : '');
+    const text = await page.evaluate(() => document.body ? document.body.innerText : '');
+    return extract ? { text, extra: await page.evaluate(extract) } : { text, extra: null };
   } finally { await page.close(); }
 }
 
@@ -106,7 +111,25 @@ function officialReady() {
   const i = t.indexOf('時刻表');
   if (i < 0) return false;
   const j = t.indexOf('運行時間', i);
-  return /\d{1,2}:\d{2}|休演|休止中/.test(t.slice(i, j > i ? j : i + 5000));
+  if (document.querySelectorAll('ul.attraction > li').length < 15) return false;   // 「運行時間」分頁也要載入完成
+  return /\d{1,2}:\d{2}|休演|休止中/.test(t.slice(i));
+}
+// 官網兩個分頁的網頁元素：表演 ul.show、設施 ul.attraction（藏在分頁裡也讀得到）
+function officialDom() {
+  const clean = (x) => (x || '').replace(/[\u00a0\u3000\s]+/g, ' ').trim();
+  const txt = (li, sel) => { const e = li.querySelector(sel); return clean(e && e.textContent); };
+  const shows = [...document.querySelectorAll('ul.show > li')].map((li) => {
+    const nameEl = li.querySelector('.show-name');
+    const name = clean(nameEl && nameEl.textContent);
+    const times = [...li.querySelectorAll('.show-times .time')].map((e) => clean(e.textContent)).filter((x) => /^\d{1,2}:\d{2}$/.test(x));
+    let text = times.join(' ');
+    if (!text && nameEl) { const c = li.cloneNode(true); c.querySelector('.show-name').remove(); text = clean(c.textContent); }
+    return { name, text };
+  }).filter((e) => e.name && /\d{1,2}:\d{2}|休演|休止/.test(e.text));
+  const operations = [...document.querySelectorAll('ul.attraction > li')].map((li) => (
+    { name: txt(li, '.attraction-name'), text: clean(txt(li, '.attraction-time') + ' ' + txt(li, 'p.attraction-status')) }
+  )).filter((e) => e.name && e.text);
+  return { shows, operations };
 }
 function fallbackReady() {
   const t = document.body ? document.body.innerText : '';
@@ -114,12 +137,13 @@ function fallbackReady() {
 }
 
 // 讀一次失敗（逾時、內容還沒出來）就再試一次
-async function fetchWithRetry(browser, url, ready, parse, label, problems) {
+async function fetchWithRetry(browser, url, ready, parse, label, problems, extract) {
   let lastText = '';
   for (let attempt = 1; attempt <= 2; attempt++) {
     try {
-      lastText = await pageText(browser, url, ready);
-      const r = parse(lastText, TODAY);
+      const got = await pageText(browser, url, ready, extract);
+      lastText = got.text;
+      const r = parse(lastText, TODAY, got.extra);
       if (!r.error) return { result: r, text: lastText };
       if (attempt === 2) problems.push(label + '：' + r.error);
     } catch (e) {
@@ -143,7 +167,7 @@ async function main() {
   const problems = [];
   let officialText = '';
   try {
-    const off = await fetchWithRetry(browser, OFFICIAL, officialReady, parseOfficialText, '官網', problems);
+    const off = await fetchWithRetry(browser, OFFICIAL, officialReady, parseOfficialText, '官網', problems, officialDom);
     officialText = off.text;
     if (off.result) { result = off.result; source = 'official'; }
     else {
