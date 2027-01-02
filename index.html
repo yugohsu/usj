@@ -33,10 +33,19 @@
 <body>
   <!-- allow：讓頁面裡的「定位」「指南針」「複製」「分享圖片」「全螢幕」能在嵌入狀態下使用 -->
   <iframe
-    src="https://script.google.com/macros/s/AKfycbzv9LpVaanyduNE5eOIr27e1TJEb4KzgnEMeSKXZjvG9YrOFX5Os_wl84FzIzG9_tuRyQ/exec"
+    id="app"
     title="環球影城-行程表"
     allow="geolocation; accelerometer; gyroscope; magnetometer; clipboard-write; web-share; fullscreen"
     allowfullscreen>
   </iframe>
+  <script>
+    // 分享連結（?p=編號）要把編號交給裡面的頁面
+    (function () {
+      var url = 'https://script.google.com/macros/s/AKfycbzv9LpVaanyduNE5eOIr27e1TJEb4KzgnEMeSKXZjvG9YrOFX5Os_wl84FzIzG9_tuRyQ/exec';
+      var p = new URLSearchParams(location.search).get('p') || '';
+      if (/^[A-Za-z0-9]{6,12}$/.test(p)) url += '?p=' + p;
+      document.getElementById('app').src = url;
+    })();
+  </script>
 </body>
 </html>
